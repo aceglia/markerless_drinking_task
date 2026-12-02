@@ -1,0 +1,19 @@
+name: rgbd_kinematics
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - opensim=4.5.2
+  - numpy
+  - scipy
+  - matplotlib
+  - pyside6
+  - pyyaml
+  - tk
+  - pip
+  - pip:
+      - filterpy==1.4.5
+      - open3d==0.20.0
+      - opencv-contrib-python==5.1.0.95
+      - pyrealsense2==2.59.2.11152
+      - ultralytics==8.4.219

@@ -1,4 +1,3 @@
-import torch
 import sys
 from data_processing.processing_apps.vicon_app import ViconProcessingApp
 from PySide6.QtWidgets import QApplication

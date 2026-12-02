@@ -1,4 +1,3 @@
-import torch
 import sys
 from data_processing.processing_apps.rgbd_app import RGBDProcessingApp
 from PySide6.QtWidgets import QApplication

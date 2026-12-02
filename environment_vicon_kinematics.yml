@@ -1,0 +1,17 @@
+name: vicon_kinematics
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - opensim=4.5.2
+  - numpy
+  - scipy
+  - matplotlib
+  - pandas
+  - pyside6
+  - pyyaml
+  - tk
+  - pip
+  - ezc3d==1.7.2
+  - pip:
+      - filterpy==1.4.5

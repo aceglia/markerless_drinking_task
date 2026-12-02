@@ -3,9 +3,7 @@ import os
 import numpy as np
 from .processor import Processor
 
-from ..rtmlib_utils import get_wholebody_model
 from ..options import RGBDProcessingOptions
-from ..rtmlib_utils import process_bag_file
 
 from ..keypoints_processor import Keypoints3DProcessor
 
@@ -15,37 +13,27 @@ class RGBDProcessor(Processor):
         super().__init__()
         self.bag_file_path = bag_file_path
         self.options = RGBDProcessingOptions()
-        self.wholebody_model = None
         self.keypoints_processor = None
         self.fps = 60
 
-    def init_model(self):
-        self.wholebody_model = get_wholebody_model(
-            device=self.options.CNN_model["device"], backend=self.options.CNN_model["backend"], mode=self.options.CNN_model["mode"], openpose_skeleton=False
-        )
-
-    def apply_options(self, options, run_pose_estimation=True):
-        self.options.from_file(options)
-        if run_pose_estimation:
-            self.init_model()
-
-    def process_single_file(self, bag_file_path, options_file_path=None, run_pose_estimation=True, run_kinematics=True):
+    def process_single_file(self, bag_file_path, options_file_path=None, run_kinematics=True):
         if options_file_path is not None and options_file_path != "":
-            self.apply_options(options_file_path, run_pose_estimation=run_pose_estimation)
-        if run_pose_estimation:
-            if self.wholebody_model is None:
-                self.init_model()
-            base_dir, image_dir = process_bag_file(
-                bag_file_path, self.wholebody_model, create_anotated_images=self.options.CNN_model["save_annotated_images"]
+            self.options.from_file(options_file_path)
+        base_dir = os.path.join(os.path.dirname(bag_file_path), os.path.splitext(os.path.basename(bag_file_path))[0])
+        image_dir = os.path.join(base_dir, "images")
+        keypoints_path = os.path.join(base_dir, "results", "keypoints.npy")
+        camera_config_path = os.path.join(base_dir, "camera_config.json")
+        if not os.path.exists(keypoints_path):
+            raise RuntimeError(
+                f"Keypoints file not found: {keypoints_path}. Run the RGB-D pose-estimation app first."
             )
-        else:
-            base_dir = os.path.join(os.path.dirname(bag_file_path), os.path.splitext(os.path.basename(bag_file_path))[0])
-            image_dir = os.path.join(base_dir, "images")
-        if not os.path.exists(base_dir + "/results/keypoints.npy"):
-            raise RuntimeError("Keypoints file not found. Please run pose estimation first.")
+        if not os.path.exists(camera_config_path):
+            raise RuntimeError(
+                f"Camera configuration not found: {camera_config_path}. Run the RGB-D pose-estimation app first."
+            )
         self.keypoints_processor = Keypoints3DProcessor()
         self.keypoints_processor.initialize_data(
-            base_dir + "/results/keypoints.npy", image_dir, os.path.join(base_dir, "camera_config.json"), show_pc=False
+            keypoints_path, image_dir, camera_config_path, show_pc=False
         )
         self.keypoints_processor.compute_3d_coordinates(track_thorax=True, track_cup=False)
         self.keypoints_processor.post_process(
@@ -55,7 +43,7 @@ class RGBDProcessor(Processor):
             smoother_nis_threshold=self.options.jump_filtering['smooth_nis_threshold'],
             nose_to_wrist_threshold=self.options.jump_filtering['nose_to_wrist_threshold'],
             save_plot=self.options.jump_filtering['save_plot'],
-            output_dir = base_dir + "/results"
+            output_dir=os.path.join(base_dir, "results"),
         )
         self.keypoints_processor.save(export_trc=True)
         
@@ -66,8 +54,10 @@ class RGBDProcessor(Processor):
 
             osim_model = rf'opensim/wu_modified_markerless_{self.keypoints_processor.side}.osim'
             setup_file = r'opensim/scaling_tool_markerless.xml'
-            marker_file = base_dir + "/results/keypoints_3d.trc"
-            output_model_path = base_dir + rf"/results/wu_modified_markerless_{self.keypoints_processor.side}_scaled.osim"
+            marker_file = os.path.join(base_dir, "results", "keypoints_3d.trc")
+            output_model_path = os.path.join(
+                base_dir, "results", f"wu_modified_markerless_{self.keypoints_processor.side}_scaled.osim"
+            )
             try:
                 self._scale_model(osim_model, output_model_path, marker_file, setup_file=setup_file)
                 scaled_model = output_model_path
@@ -88,5 +78,5 @@ class RGBDProcessor(Processor):
                 threshold_onset=self.options.motion_segmentation['threshold_onset'],
                 threshold_drinking=self.options.motion_segmentation['threshold_drinking'],
                 threshold_transporting=self.options.motion_segmentation['threshold_transporting'],
-                output_dir=base_dir + "/results"
+                output_dir=os.path.join(base_dir, "results"),
             )

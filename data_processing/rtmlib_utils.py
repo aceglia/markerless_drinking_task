@@ -37,27 +37,26 @@ def get_image_range(dir_path):
 
 def process_bag_file(file, wholebody, create_anotated_images=True):
     print("Processing file: ", file)
-    if os.path.exists(file):
-        bag_path = file
-    else:
-        return
-    start_frame, end_frame = get_image_range(file.removesuffix(".db3"))
+    if not os.path.exists(file):
+        raise FileNotFoundError(f"RealSense recording not found: {file}")
+    bag_path = file
+    start_frame, end_frame = get_image_range(os.path.splitext(file)[0])
     pipeline, align, converter, base_dir, tmp_path = init_db3(bag_path)
     keypoints_mat = None
     if create_anotated_images:
-        os.makedirs(tmp_path + "/annotated", exist_ok=True)
-    import time
+        os.makedirs(os.path.join(tmp_path, "annotated"), exist_ok=True)
 
-    tic = time.time()
-    count = 0
+    accel_count = 0
     try:
         while True:
-            frames = get_frame(pipeline, align, timeout=1500)
-            if count > 50:
-                converter.save_config(os.path.join(base_dir, "camera_config.json"))
-            else:
+            try:
+                frames = get_frame(pipeline, align, timeout=1500)
+            except RuntimeError:
+                break
+
+            if accel_count < 50:
                 converter.add_accel_frame(frames)
-                count += 1
+                accel_count += 1
             frame_number = frames.frame_number
 
             if frame_number < start_frame or frame_number > end_frame:
@@ -80,7 +79,7 @@ def process_bag_file(file, wholebody, create_anotated_images=True):
             min_dist = np.argmin(distance)
             if create_anotated_images:
                 img = wholebody.draw_skeleton(img, keypoints[min_dist : min_dist + 1], scores, kpt_thr=0)
-                cv2.imwrite(os.path.join(tmp_path + "/annotated", f"color_{frame_number}_annotated.png"), img)
+                cv2.imwrite(os.path.join(tmp_path, "annotated", f"color_{frame_number}_annotated.png"), img)
             idx = np.zeros_like(scores) + frame_number
             global_mat = np.concatenate(
                 (keypoints[min_dist], scores[min_dist][:, None], idx[min_dist][:, None]), axis=-1
@@ -88,14 +87,12 @@ def process_bag_file(file, wholebody, create_anotated_images=True):
             keypoints_mat = (
                 np.vstack([keypoints_mat, global_mat[None]]) if keypoints_mat is not None else global_mat[None]
             )
-    except:
-        if count <= 50:
-            converter.save_config(os.path.join(base_dir, "camera_config.json"))
-        pass
     finally:
-        if count <= 50:
+        try:
             converter.save_config(os.path.join(base_dir, "camera_config.json"))
-        print(time.time() - tic)
-        pipeline.stop()
-        np.save(base_dir + "/results/keypoints", keypoints_mat)
+        finally:
+            pipeline.stop()
+    if keypoints_mat is None:
+        raise RuntimeError(f"No pose keypoints were generated from the recording: {file}")
+    np.save(os.path.join(base_dir, "results", "keypoints.npy"), keypoints_mat)
     return base_dir, tmp_path
