@@ -8,7 +8,6 @@ dependencies:
   - scipy
   - matplotlib
   - pandas
-  - pyside6
   - pyyaml
   - tk
   - pip

@@ -1,137 +1,157 @@
-from PySide6.QtWidgets import (
-    QMainWindow,
-    QWidget,
-    QPushButton,
-    QLabel,
-    QLineEdit,
-    QTextEdit,
-    QFileDialog,
-    QCheckBox,
-    QGridLayout,
-)
-from PySide6.QtCore import Signal
+import os
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from .match_file_utils import deduplicate_paths_by_filename, find_matching_db3_files
 from .rgbd_processor import RGBDProcessor
 
-class RGBDProcessingApp(QMainWindow):
-    processing_failed = Signal(str)
-    processing_succeeded = Signal()
 
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("RGB-D 3D Reconstruction and Kinematics")
-        self.setGeometry(100, 100, 800, 600)
-        self.central_widget = QWidget()
-        self.setCentralWidget(self.central_widget)
-        self._init_layout()
+class RGBDProcessingApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("RGB-D 3D Reconstruction and Kinematics")
+        self.root.geometry("650x500")
+        self.files = []
+        self.options_file = tk.StringVar()
+        self.run_kinematics = tk.BooleanVar(value=True)
         self.processor = RGBDProcessor(bag_file_path=None)
-        self.process_thread = None
-        self.processing_failed.connect(self._show_processing_error)
-        self.processing_succeeded.connect(self._processing_completed)
 
-    def _init_layout(self):
-        file_selection_layout = QGridLayout()
+        ttk.Label(root, text="Select RealSense .db3 recordings:").pack(anchor="w", padx=16, pady=(16, 6))
 
-        self.trials_file_label = QLabel("RGB-D Trials (.db3):")
-        self.trials_file_input = QTextEdit()
-        self.trials_file_input.setReadOnly(True)
-        self.trials_file_input.setMaximumHeight(100)
-        self.trials_file_browse_button = QPushButton("Browse")
-        self.trials_file_browse_button.clicked.connect(self.browse_trials_file)
+        file_frame = ttk.Frame(root)
+        file_frame.pack(fill="x", padx=16)
+        ttk.Button(file_frame, text="Add files", command=self.select_files).pack(side="left")
+        ttk.Button(file_frame, text="Add folder", command=self.select_folder).pack(side="left", padx=8)
+        ttk.Button(file_frame, text="Clear", command=self.clear_files).pack(side="left")
+        ttk.Button(file_frame, text="Load match files", command=self.find_match_files).pack(side="right")
 
-        file_selection_layout.addWidget(self.trials_file_label, 1, 0)
-        file_selection_layout.addWidget(self.trials_file_input, 1, 1)
-        file_selection_layout.addWidget(self.trials_file_browse_button, 1, 2)
-        self.kinematics_box = QCheckBox("Enable Kinematics Computation")
-        self.kinematics_box.setChecked(True)
-        file_selection_layout.addWidget(self.kinematics_box, 2, 0, 1, 2)
-        self.process_button = QPushButton("Process")
-        self.process_button.clicked.connect(self.process_data)
-        self.process_button.setEnabled(False)
+        list_frame = ttk.Frame(root)
+        list_frame.pack(fill="both", expand=True, padx=16, pady=12)
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side="right", fill="y")
+        self.file_list = tk.Listbox(list_frame, yscrollcommand=scrollbar.set)
+        self.file_list.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.file_list.yview)
 
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.clicked.connect(self.cancel_processing)
+        options_frame = ttk.Frame(root)
+        options_frame.pack(fill="x", padx=16, pady=(0, 8))
+        ttk.Label(options_frame, text="Options file (optional):").pack(side="left")
+        self.options_entry = ttk.Entry(options_frame, textvariable=self.options_file)
+        self.options_entry.pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(options_frame, text="Browse", command=self.select_options_file).pack(side="left")
 
-        self.option_files_label = QLabel("Options File (optional):")
-        self.options_file = QLineEdit()
-        self.options_file_browse_button = QPushButton("Browse")
-        self.options_file_browse_button.clicked.connect(self.browse_options_file)
-        file_selection_layout.addWidget(QLabel("Run the pose-estimation app first for these trials."), 3, 0, 1, 4)
-        file_selection_layout.addWidget(self.process_button, 4, 0, 1, 4)
-        file_selection_layout.addWidget(self.option_files_label, 5, 0)
-        file_selection_layout.addWidget(self.options_file, 5, 1)
-        file_selection_layout.addWidget(self.options_file_browse_button, 5, 2)
+        ttk.Checkbutton(
+            root,
+            text="Enable kinematics computation",
+            variable=self.run_kinematics,
+        ).pack(anchor="w", padx=16, pady=(0, 8))
 
-        self.central_widget.setLayout(file_selection_layout)
+        self.status = tk.StringVar(value="Select one or more .db3 recordings.")
+        ttk.Label(root, textvariable=self.status).pack(anchor="w", padx=16, pady=(0, 8))
 
-    def browse_trials_file(self):
-        file_path, _ = QFileDialog.getOpenFileNames(
-            self, "Select Trials File", "", "RealSense DB3 Files (*.db3);;All Files (*)"
+        self.process_button = ttk.Button(root, text="Run 3D reconstruction", command=self.process)
+        self.process_button.pack(padx=16, pady=(0, 16), anchor="e")
+
+    def select_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select RealSense recordings",
+            filetypes=(("RealSense DB3 files", "*.db3"), ("All files", "*.*")),
         )
-        if file_path:
-            self.trials_file_input.clear()
-            self.trials_file_input.setText("\n".join(file_path))
-            self.check_files_selected()
+        self._add_files(paths)
 
-    def browse_options_file(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Select Options File", "", "YAML Files (*.yaml);;All Files (*)")
-        if file_path:
-            self.options_file.setText(file_path)
-            self.processor.options.from_file(file_path)
-            self.check_files_selected()
+    def select_folder(self):
+        folder = filedialog.askdirectory(title="Select folder containing .db3 recordings")
+        if folder:
+            paths = [
+                os.path.join(folder, name)
+                for name in sorted(os.listdir(folder))
+                if name.lower().endswith(".db3") and os.path.isfile(os.path.join(folder, name))
+            ]
+            self._add_files(paths)
 
-    def cancel_processing(self):
-        if self.process_thread and self.process_thread.is_alive():
-            self.process_thread.join(timeout=1)
-            if self.process_thread.is_alive():
-                print("Processing thread is still running. Please wait for it to finish.")
-            else:
-                print("Processing thread has been terminated.")
+    def find_match_files(self):
+        match_name = simpledialog.askstring(
+            "Match file name",
+            "Enter the match file name (default: file_match.txt).\n"
+            "Use '*' for partial names, e.g. '*_file_match.txt'.",
+            initialvalue="file_match.txt",
+            parent=self.root,
+        )
+        if match_name is None:
+            return
+        if not match_name:
+            match_name = "file_match.txt"
+        folder = filedialog.askdirectory(title="Select folder where to look for match files")
+        if not folder:
+            return
 
-    def check_files_selected(self):
-        if (
-            self.trials_file_input.toPlainText() != ""
-        ):
-            self.process_button.setEnabled(True)
-        else:
-            self.process_button.setEnabled(False)
+        try:
+            files, match_files = find_matching_db3_files(folder, match_name)
+        except (OSError, UnicodeError, ValueError) as error:
+            messagebox.showerror("Could not load match files", str(error), parent=self.root)
+            return
+        self._add_files(files)
+        self.status.set(f"Found {len(match_files)} match files and loaded {len(files)} recording(s).")
 
-    def _threaded_process_data(self, path_list, options_file_path, run_kinematics):
+    def _add_files(self, paths):
+        unique_files, duplicates = deduplicate_paths_by_filename([*self.files, *paths])
+        added_files = unique_files[len(self.files):]
+        self.files = unique_files
+        for path in added_files:
+            self.file_list.insert("end", path)
+        duplicate_status = f"; skipped {len(duplicates)} duplicate filename(s)" if duplicates else ""
+        self.status.set(f"{len(self.files)} recording(s) selected{duplicate_status}.")
+
+    def clear_files(self):
+        self.files.clear()
+        self.file_list.delete(0, "end")
+        self.status.set("Select one or more .db3 recordings.")
+
+    def select_options_file(self):
+        path = filedialog.askopenfilename(
+            title="Select RGB-D processing options",
+            filetypes=(("YAML files", "*.yaml *.yml"), ("All files", "*.*")),
+        )
+        if path:
+            self.options_file.set(path)
+
+    def process(self):
+        if not self.files:
+            messagebox.showwarning("No recordings selected", "Select one or more .db3 recordings first.")
+            return
+
+        missing_files = [path for path in self.files if not os.path.isfile(path)]
+        if missing_files:
+            messagebox.showerror("Recording not found", "\n".join(missing_files), parent=self.root)
+            return
+
+        self.process_button.config(state="disabled")
+        self.status.set("Starting 3D reconstruction...")
+        threading.Thread(
+            target=self._process_files,
+            args=(self.files.copy(), self.options_file.get(), self.run_kinematics.get()),
+            daemon=True,
+        ).start()
+
+    def _process_files(self, files, options_file_path, run_kinematics):
         try:
             self.processor.process_trials(
-                path_list=path_list,
+                path_list=files,
                 options_file_path=options_file_path,
                 run_kinematics=run_kinematics,
             )
         except Exception as error:
-            self.processing_failed.emit(str(error))
+            self.root.after(0, self._processing_failed, str(error))
         else:
-            self.processing_succeeded.emit()
-        
-    def process_data(self):
-        import threading
-        self.process_button.setEnabled(False)
-        self.process_thread = threading.Thread(
-            target=self._threaded_process_data,
-            args=(self.trial_files, self.options_file.text(), self.kinematics_box.isChecked()),
-            daemon=True,
-        )
-        self.process_thread.start()
+            self.root.after(0, self._processing_finished)
 
-    def _show_processing_error(self, error):
-        from PySide6.QtWidgets import QMessageBox
+    def _processing_failed(self, error):
+        self.process_button.config(state="normal")
+        self.status.set("3D reconstruction failed.")
+        messagebox.showerror("Processing failed", error, parent=self.root)
 
-        self.process_button.setEnabled(True)
-        QMessageBox.critical(self, "Processing failed", error)
-
-    def _processing_completed(self):
-        self.process_button.setEnabled(True)
-
-    def closeEvent(self, event):
-        event.accept()
-
-    @property
-    def trial_files(self):
-        if self.trials_file_input.toPlainText() == "":
-            return []
-        return self.trials_file_input.toPlainText().split("\n")
+    def _processing_finished(self):
+        self.process_button.config(state="normal")
+        self.status.set("3D reconstruction completed.")
+        messagebox.showinfo("Processing finished", "RGB-D 3D reconstruction completed.", parent=self.root)

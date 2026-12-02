@@ -26,8 +26,15 @@ the dependencies for the image-extraction app.
    saves the keypoints, RGB-D images, and camera configuration beside each
    recording.
 3. Reconstruct 3D points and estimate RGB-D kinematics: activate
-   `rgbd_kinematics` and run `python rgbd_processing_app.py`. Select the same
-   `.db3` recordings used for pose estimation; this app reads the pose results
-   already saved for each recording.
+   `rgbd_kinematics` and run `python rgbd_processing_app.py`. Add the `.db3`
+   recordings used for pose estimation directly, select a folder, or load them
+   from matching files. Optionally choose a YAML options file and toggle
+   kinematics computation; this app reads the pose results already saved for
+   each recording.
 4. Process Vicon data: activate `vicon_kinematics` and run
-   `python processing_app.py`.
+   `python processing_app.py`. Add calibration C3D files (their paths are not
+   listed) and trial C3D files, then optionally select an OpenSim model,
+   scaling setup, processing options file, and RGB-D matching file. Vicon
+   trials run in parallel; the worker-process selector defaults to four (or
+   fewer if the machine reports fewer CPU cores) and is capped by the number
+   of trials selected.

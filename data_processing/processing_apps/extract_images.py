@@ -10,7 +10,7 @@ import pyrealsense2 as rs
 from pathlib import Path
 
 from data_processing.camera_converter import CameraConverter
-from .match_file_utils import find_matching_db3_files
+from .match_file_utils import deduplicate_paths_by_filename, find_matching_db3_files
 
 
 def process_file(args):
@@ -203,11 +203,13 @@ class App:
             self._add_files(paths)
 
     def _add_files(self, paths):
-        for path in paths:
-            if path not in self.files:
-                self.files.append(path)
-                self.file_list.insert("end", path)
-        self.status.set(f"{len(self.files)} recording(s) selected.")
+        unique_files, duplicates = deduplicate_paths_by_filename([*self.files, *paths])
+        added_files = unique_files[len(self.files):]
+        self.files = unique_files
+        for path in added_files:
+            self.file_list.insert("end", path)
+        duplicate_status = f"; skipped {len(duplicates)} duplicate filename(s)" if duplicates else ""
+        self.status.set(f"{len(self.files)} recording(s) selected{duplicate_status}.")
 
     def clear_files(self):
         self.files.clear()

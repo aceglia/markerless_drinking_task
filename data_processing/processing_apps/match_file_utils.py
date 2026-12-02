@@ -1,6 +1,22 @@
 import os
 
 
+def deduplicate_paths_by_filename(paths):
+    unique_paths = []
+    duplicate_paths = []
+    seen_filenames = set()
+
+    for path in paths:
+        filename = os.path.basename(os.path.normpath(path)).casefold()
+        if filename in seen_filenames:
+            duplicate_paths.append(path)
+            continue
+        seen_filenames.add(filename)
+        unique_paths.append(path)
+
+    return unique_paths, duplicate_paths
+
+
 def find_matching_db3_files(folder, match_name="file_match.txt"):
     if not os.path.isdir(folder):
         raise NotADirectoryError(f"Match-file folder does not exist: {folder}")
@@ -10,7 +26,6 @@ def find_matching_db3_files(folder, match_name="file_match.txt"):
         raise ValueError("The match-file name must include at least one non-wildcard character.")
     match_files = []
     db3_files = []
-    seen_files = set()
 
     for current_folder, _, filenames in os.walk(folder):
         for filename in filenames:
@@ -34,10 +49,7 @@ def find_matching_db3_files(folder, match_name="file_match.txt"):
                         if os.path.isabs(reference)
                         else os.path.join(current_folder, reference)
                     )
-                    db3_path = os.path.normpath(db3_path)
-                    normalized_path = os.path.normcase(db3_path)
-                    if normalized_path not in seen_files:
-                        seen_files.add(normalized_path)
-                        db3_files.append(db3_path)
+                    db3_files.append(os.path.normpath(db3_path))
 
-    return db3_files, match_files
+    unique_db3_files, _ = deduplicate_paths_by_filename(db3_files)
+    return unique_db3_files, match_files

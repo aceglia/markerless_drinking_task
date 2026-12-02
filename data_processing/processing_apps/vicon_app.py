@@ -1,193 +1,293 @@
 import os
+import threading
+import tkinter as tk
+from multiprocessing import Pool
+from tkinter import filedialog, messagebox, ttk
 
-from PySide6.QtWidgets import (
-    QMainWindow,
-    QWidget,
-    QPushButton,
-    QLabel,
-    QLineEdit,
-    QFileDialog,
-    QGridLayout,
-    QCheckBox,
-)
-from .vicon_processor import ViconProcessor
-from .popup_utils import ScalingDialog
+from .match_file_utils import deduplicate_paths_by_filename
+from .vicon_processor import _configure_vicon_worker, process_vicon_trial
 
 
-class ViconProcessingApp(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Vicon Processing App")
-        self.setGeometry(100, 100, 800, 600)
-        self.central_widget = QWidget()
-        self.setCentralWidget(self.central_widget)
-        self.scaling_tools_file = None
-        self._init_layout()
-        self.processor = None
+class ViconProcessingApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Vicon Kinematics Evaluation")
+        self.root.geometry("720x700")
+        self.calibration_files = []
+        self.trial_files = []
+        self.opensim_model = tk.StringVar()
+        self.scaling_setup = tk.StringVar()
+        self.options_file = tk.StringVar()
+        self.rgbd_match_file = tk.StringVar()
+        self.max_workers = max(1, os.cpu_count() or 1)
+        self.worker_count = tk.IntVar(value=min(4, self.max_workers))
 
-    def _init_layout(self):
-        # Create file selection layout
-        file_selection_layout = QGridLayout()
-        self.calibration_files_label = QLabel("Calibration Files:")
-        self.calibration_files_input = QLineEdit()
-        self.calibration_files_browse_button = QPushButton("Browse")
-        self.calibration_files_browse_button.clicked.connect(self.browse_calibration_files)
+        ttk.Label(root, text="Select Vicon C3D files:").pack(anchor="w", padx=16, pady=(16, 6))
 
-        file_selection_layout.addWidget(self.calibration_files_label, 0, 0)
-        file_selection_layout.addWidget(self.calibration_files_input, 0, 1)
-        file_selection_layout.addWidget(self.calibration_files_browse_button, 0, 2)
+        calibration_frame = ttk.Frame(root)
+        calibration_frame.pack(fill="x", padx=16, pady=(0, 8))
+        ttk.Button(
+            calibration_frame,
+            text="Add calibration files",
+            command=self.select_calibration_files,
+        ).pack(side="left")
+        ttk.Button(
+            calibration_frame,
+            text="Clear",
+            command=self.clear_calibration_files,
+        ).pack(side="left", padx=8)
+        self.calibration_status = tk.StringVar(value="No calibration files selected.")
+        ttk.Label(calibration_frame, textvariable=self.calibration_status).pack(side="left", padx=8)
 
-        self.trials_file_label = QLabel("Trial Files:")
-        self.trials_file_input = QLineEdit()
-        self.trials_file_browse_button = QPushButton("Browse")
-        self.trials_file_browse_button.clicked.connect(self.browse_trials_file)
+        trial_frame = ttk.Frame(root)
+        trial_frame.pack(fill="x", padx=16)
+        ttk.Button(trial_frame, text="Add trial files", command=self.select_trial_files).pack(side="left")
+        ttk.Button(trial_frame, text="Clear trials", command=self.clear_trial_files).pack(side="left", padx=8)
 
-        self.rgbd_dir_label = QLabel("RGBD match file: (optional)")
-        self.rgbd_file_input = QLineEdit()
-        self.rgbd_dir_browse_button = QPushButton("Browse")
-        self.rgbd_dir_browse_button.clicked.connect(self.browse_rgbd_dir)
+        list_frame = ttk.Frame(root)
+        list_frame.pack(fill="both", expand=True, padx=16, pady=8)
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side="right", fill="y")
+        self.trial_list = tk.Listbox(list_frame, yscrollcommand=scrollbar.set)
+        self.trial_list.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.trial_list.yview)
 
-        file_selection_layout.addWidget(self.trials_file_label, 1, 0)
-        file_selection_layout.addWidget(self.trials_file_input, 1, 1)
-        file_selection_layout.addWidget(self.trials_file_browse_button, 1, 2)
+        self._add_optional_file_row(
+            root,
+            "OpenSim model (optional):",
+            self.opensim_model,
+            "Select OpenSim model",
+            (("OpenSim models", "*.osim"), ("All files", "*.*")),
+        )
+        self._add_optional_file_row(
+            root,
+            "Scaling setup tool (optional):",
+            self.scaling_setup,
+            "Select scaling setup tool",
+            (("XML files", "*.xml"), ("All files", "*.*")),
+        )
+        self._add_optional_file_row(
+            root,
+            "Processing options (optional):",
+            self.options_file,
+            "Select Vicon processing options",
+            (("YAML files", "*.yaml *.yml"), ("All files", "*.*")),
+        )
+        self._add_optional_file_row(
+            root,
+            "RGB-D matching file (optional):",
+            self.rgbd_match_file,
+            "Select RGB-D matching file",
+            (("Text files", "*.txt"), ("All files", "*.*")),
+        )
 
-        self.opensim_file_label = QLabel("OpenSim Model (optional):")
-        self.opensim_file_input = QLineEdit()
-        self.opensim_file_browse_button = QPushButton("Browse")
-        self.opensim_file_browse_button.clicked.connect(self.browse_opensim_file)
+        worker_frame = ttk.Frame(root)
+        worker_frame.pack(fill="x", padx=16, pady=(8, 0))
+        ttk.Label(worker_frame, text="Worker processes (CPU cores):").pack(side="left")
+        ttk.Spinbox(
+            worker_frame,
+            from_=1,
+            to=self.max_workers,
+            width=5,
+            textvariable=self.worker_count,
+        ).pack(side="left", padx=8)
 
-        # self.scale_model_button = QPushButton("Model scaling options")
-        # self.scale_model_button.clicked.connect(self.open_model_scaling_options)
+        self.status = tk.StringVar(value="Add calibration files and trial files to begin.")
+        ttk.Label(root, textvariable=self.status).pack(anchor="w", padx=16, pady=(8, 8))
 
-        self.scale_model_file = QPushButton("Scaling setup file (optional)")
-        self.scale_model_file.clicked.connect(self.load_scaling_tools)
+        self.process_button = ttk.Button(root, text="Process Vicon trials", command=self.process)
+        self.process_button.pack(padx=16, pady=(0, 16), anchor="e")
 
-        file_selection_layout.addWidget(self.opensim_file_label, 2, 0)
-        file_selection_layout.addWidget(self.opensim_file_input, 2, 1)
-        file_selection_layout.addWidget(self.opensim_file_browse_button, 2, 2)
-        # file_selection_layout.addWidget(self.scale_model_button, 2, 3)
-        file_selection_layout.addWidget(self.scale_model_file, 2, 3)
+    def _add_optional_file_row(self, parent, label, variable, title, filetypes):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", padx=16, pady=4)
+        ttk.Label(row, text=label, width=28).pack(side="left")
+        ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(
+            row,
+            text="Browse",
+            command=lambda: self._select_optional_file(variable, title, filetypes),
+        ).pack(side="left")
 
-        self.option_files_label = QLabel("Options File (optional):")
-        self.options_files = QLineEdit()
-        self.options_files_browse_button = QPushButton("Browse")
-        self.options_files_browse_button.clicked.connect(self.browse_options_file)
+    def _select_optional_file(self, variable, title, filetypes):
+        path = filedialog.askopenfilename(title=title, filetypes=filetypes)
+        if path:
+            variable.set(path)
 
-        self.process_button = QPushButton("Process")
-        self.process_button.clicked.connect(self.process_data)
-        self.process_button.setEnabled(False)
+    def select_calibration_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select Vicon calibration C3D files",
+            filetypes=(("C3D files", "*.c3d"), ("All files", "*.*")),
+        )
+        if not paths:
+            return
+        self.calibration_files, duplicates = deduplicate_paths_by_filename(
+            [*self.calibration_files, *paths]
+        )
+        self._update_calibration_status()
+        if duplicates:
+            messagebox.showinfo(
+                "Duplicate files removed",
+                f"Skipped {len(duplicates)} duplicate calibration file name(s).",
+                parent=self.root,
+            )
 
+    def clear_calibration_files(self):
+        self.calibration_files.clear()
+        self._update_calibration_status()
 
-        file_selection_layout.addWidget(self.option_files_label, 3, 0)
-        file_selection_layout.addWidget(self.options_files, 3, 1)
-        file_selection_layout.addWidget(self.options_files_browse_button, 3, 2)
-        file_selection_layout.addWidget(self.rgbd_dir_label, 4, 0)
-        file_selection_layout.addWidget(self.rgbd_file_input, 4, 1)
-        file_selection_layout.addWidget(self.rgbd_dir_browse_button, 4, 2)
+    def _update_calibration_status(self):
+        count = len(self.calibration_files)
+        self.calibration_status.set(
+            f"{count} calibration file(s) selected." if count else "No calibration files selected."
+        )
 
-        file_selection_layout.addWidget(self.process_button, 5, 0, 1, 4)
+    def select_trial_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select Vicon trial C3D files",
+            filetypes=(("C3D files", "*.c3d"), ("All files", "*.*")),
+        )
+        self._add_trial_files(paths)
 
+    def _add_trial_files(self, paths):
+        self.trial_files, duplicates = deduplicate_paths_by_filename([*self.trial_files, *paths])
+        self.trial_list.delete(0, "end")
+        for path in self.trial_files:
+            self.trial_list.insert("end", path)
+        if duplicates:
+            messagebox.showinfo(
+                "Duplicate files removed",
+                f"Skipped {len(duplicates)} duplicate trial file name(s).",
+                parent=self.root,
+            )
+        self.status.set(f"{len(self.trial_files)} trial file(s) selected.")
 
-        self.central_widget.setLayout(file_selection_layout)
+    def clear_trial_files(self):
+        self.trial_files.clear()
+        self.trial_list.delete(0, "end")
+        self.status.set("Add calibration files and trial files to begin.")
 
-    def load_scaling_tools(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Select Scaling Tools File", "", "XML Files (*.xml);;All Files (*)")
-        if file_path:
-            self.scaling_tools_file = file_path
-            print(f"Loaded scaling tools from: {file_path}")
-
-    def open_model_scaling_options(self):
-        if self.scaling_option is None:
-            self.scaling_option = ScalingDialog(self)
-        if self.scaling_option.exec_() == ScalingDialog.Accepted:
-            self.opensim_scale.setChecked(self.scaling_option.scale_checkbox.isChecked())
-
-    def extract_db3_from_match_files(self, match_files):
-        vicon_file = None
-        db3_file = None
-        files = {}
-        with open(match_files, "r") as f:
-            lines = f.readlines()
-            for line in lines:
+    @staticmethod
+    def extract_db3_from_match_files(match_file_path):
+        matches = {}
+        with open(match_file_path, "r", encoding="utf-8-sig") as match_file:
+            vicon_file = None
+            db3_file = None
+            for line in match_file:
                 if "Vicon File Name:" in line:
-                    vicon_file = line.split("Vicon File Name:")[1].split('.x2d')[0].strip()
+                    vicon_file = line.split("Vicon File Name:", 1)[1].split(".x2d", 1)[0].strip()
                 if "RGBD File Name:" in line:
-                    db3_file = line.split("RGBD File Name:")[1].split('.db3')[0].strip()
+                    db3_reference = line.split("RGBD File Name:", 1)[1].strip()
+                    extension_index = db3_reference.lower().find(".db3")
+                    db3_file = (
+                        db3_reference[:extension_index].strip()
+                        if extension_index >= 0
+                        else None
+                    )
                 if vicon_file and db3_file:
-                    files[vicon_file] = os.path.join(os.path.dirname(match_files), db3_file)
-        return files
+                    db3_path = (
+                        db3_file
+                        if os.path.isabs(db3_file)
+                        else os.path.join(os.path.dirname(match_file_path), db3_file)
+                    )
+                    matches[os.path.basename(vicon_file)] = os.path.normpath(db3_path)
+                    vicon_file = None
+                    db3_file = None
+        return matches
 
-    def browse_rgbd_dir(self):
-        match_file_path, _ = QFileDialog.getOpenFileName(self, "Select RGBD match file", "", "Text Files (*.txt);;All Files (*)")
-        if match_file_path:
-            self.rgbd_file_input.setText(match_file_path)
-            self.check_files_selected()
-
-    def browse_calibration_files(self):
-        file_path, _ = QFileDialog.getOpenFileNames(self, "Select Calibration Files", "", "C3D Files (*.c3d);;All Files (*)")
-        if file_path:
-            self.calibration_files_input.setText(";".join(file_path))
-            self.check_files_selected()
-
-    def browse_trials_file(self):
-        file_path, _ = QFileDialog.getOpenFileNames(self, "Select Trials File", "", "C3D Files (*.c3d);;All Files (*)")
-        if file_path:
-            self.trials_file_input.setText(";".join(file_path))
-            self.check_files_selected()
-
-    def browse_opensim_file(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Select OpenSim Model File", "", "OpenSim Files (*.osim);;All Files (*)")
-        if file_path:
-            self.opensim_file_input.setText(file_path)
-            self.check_files_selected()
-
-    def browse_options_file(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Select Options File", "", "YAML Files (*.yaml);;All Files (*)")
-        if file_path:
-            self.options_files.setText(file_path)
-            self.check_files_selected()
-
-    def check_files_selected(self):
-        if (
-            self.trials_file_input.text()
-            and self.calibration_files_input.text()
-        ):
-            self.process_button.setEnabled(True)
-        else:
-            self.process_button.setEnabled(False)
-        
-    def _threaded_process_data(self):
+    def process(self):
         try:
-            if self.processor is None:
-                self.processor = ViconProcessor()
-            self.processor.initialize(calibration_files=self.calibration_files, options_file=self.options_files.text())
-            osim_model = r"opensim/wu_modified_vicon.osim" if self.opensim_file_input.text() == "" else self.opensim_file_input.text()
-            scaling_tool = r"opensim/scaling_tool_vicon.xml" if self.scaling_tools_file is None else self.scaling_tools_file
-            trials_file = [self.trials_file_input.text()] if isinstance(self.trials_file_input.text(), str) else self.trials_file_input.text()
-            matching_files = self.extract_db3_from_match_files(self.rgbd_file_input.text()) if self.rgbd_file_input.text() != "" else []
-            self.processor.batch_process_trials(trials_file, opensim_model=osim_model, scale=scaling_tool, rgbd_matching_files=matching_files)
-            self.process_button.setEnabled(True)
-        except Exception as e:
-            print(f"Error during processing: {e}")
-            self.process_button.setEnabled(True)
+            worker_count = self.worker_count.get()
+        except (tk.TclError, ValueError):
+            messagebox.showwarning(
+                "Invalid worker count",
+                "Enter a whole number of worker processes.",
+                parent=self.root,
+            )
+            return
+        if not 1 <= worker_count <= self.max_workers:
+            messagebox.showwarning(
+                "Invalid worker count",
+                f"Choose between 1 and {self.max_workers} worker processes.",
+                parent=self.root,
+            )
+            return
+        if not self.calibration_files:
+            messagebox.showwarning("No calibration files", "Add at least one calibration C3D file.", parent=self.root)
+            return
+        if not self.trial_files:
+            messagebox.showwarning("No trial files", "Add at least one trial C3D file.", parent=self.root)
+            return
 
-    def process_data(self):
-        import threading
-        self.process_button.setEnabled(False)
-        self.process_thread = threading.Thread(target=self._threaded_process_data, daemon=True)
-        self.process_thread.start()
+        selected_files = [*self.calibration_files, *self.trial_files]
+        if self.opensim_model.get():
+            selected_files.append(self.opensim_model.get())
+        if self.scaling_setup.get():
+            selected_files.append(self.scaling_setup.get())
+        if self.options_file.get():
+            selected_files.append(self.options_file.get())
+        if self.rgbd_match_file.get():
+            selected_files.append(self.rgbd_match_file.get())
+        missing_files = [path for path in selected_files if not os.path.isfile(path)]
+        if missing_files:
+            messagebox.showerror("File not found", "\n".join(missing_files), parent=self.root)
+            return
 
-    def closeEvent(self, event):
-        event.accept()
+        worker_count = min(worker_count, len(self.trial_files))
+        self.process_button.config(state="disabled")
+        self.status.set(
+            f"Processing {len(self.trial_files)} Vicon trial(s) using {worker_count} worker(s)..."
+        )
+        threading.Thread(
+            target=self._process_files,
+            args=(
+                self.calibration_files.copy(),
+                self.trial_files.copy(),
+                self.opensim_model.get(),
+                self.scaling_setup.get(),
+                self.options_file.get(),
+                self.rgbd_match_file.get(),
+                worker_count,
+            ),
+            daemon=True,
+        ).start()
 
-    @property
-    def calibration_files(self):
-        if self.calibration_files_input.text() == "":
-            return []
-        return self.calibration_files_input.text().split(";")
+    def _process_files(
+        self,
+        calibration_files,
+        trial_files,
+        opensim_model,
+        scaling_setup,
+        options_file,
+        rgbd_match_file,
+        worker_count,
+    ):
+        try:
+            matching_files = (
+                self.extract_db3_from_match_files(rgbd_match_file)
+                if rgbd_match_file
+                else None
+            )
+            opensim_model = opensim_model or r"opensim/wu_modified_vicon.osim"
+            scaling_setup = scaling_setup or r"opensim/scaling_tool_vicon.xml"
+            tasks = [(path, opensim_model, scaling_setup) for path in trial_files]
+            with Pool(
+                processes=worker_count,
+                initializer=_configure_vicon_worker,
+                initargs=(calibration_files, options_file or None, matching_files),
+            ) as pool:
+                pool.map(process_vicon_trial, tasks)
+        except Exception as error:
+            self.root.after(0, self._processing_failed, str(error))
+        else:
+            self.root.after(0, self._processing_finished)
 
-    @property
-    def trial_files(self):
-        if self.trials_file_input.text() == "":
-            return []
-        return self.trials_file_input.text().split(";")
+    def _processing_failed(self, error):
+        self.process_button.config(state="normal")
+        self.status.set("Vicon processing failed.")
+        messagebox.showerror("Processing failed", error, parent=self.root)
+
+    def _processing_finished(self):
+        self.process_button.config(state="normal")
+        self.status.set("Vicon processing completed.")
+        messagebox.showinfo("Processing finished", "Vicon trials processed successfully.", parent=self.root)

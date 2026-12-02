@@ -7,7 +7,6 @@ dependencies:
   - numpy
   - scipy
   - matplotlib
-  - pyside6
   - pyyaml
   - tk
   - pip

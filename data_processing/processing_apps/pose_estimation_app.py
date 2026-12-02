@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from ..rtmlib_utils import get_wholebody_model, process_bag_file
-from .match_file_utils import find_matching_db3_files
+from .match_file_utils import deduplicate_paths_by_filename, find_matching_db3_files
 
 
 class ModelParametersDialog(tk.Toplevel):
@@ -120,11 +120,13 @@ class PoseEstimationApp:
             self._add_files(paths)
 
     def _add_files(self, paths):
-        for path in paths:
-            if path not in self.files:
-                self.files.append(path)
-                self.file_list.insert("end", path)
-        self.status.set(f"{len(self.files)} recording(s) selected.")
+        unique_files, duplicates = deduplicate_paths_by_filename([*self.files, *paths])
+        added_files = unique_files[len(self.files):]
+        self.files = unique_files
+        for path in added_files:
+            self.file_list.insert("end", path)
+        duplicate_status = f"; skipped {len(duplicates)} duplicate filename(s)" if duplicates else ""
+        self.status.set(f"{len(self.files)} recording(s) selected{duplicate_status}.")
 
     def find_match_files(self):
         match_name = simpledialog.askstring(

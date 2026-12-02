@@ -5,7 +5,6 @@ import ezc3d
 from .processor import Processor
 from ..options import ViconProcessorOptions
 
-
 class Cluster:
     def __init__(self, name, cluster_markers, projected_markers):
         self.name = name
@@ -273,6 +272,39 @@ class ViconProcessor(Processor):
             markers_data /= 1000.0
         self.options.set_events(events=data["parameters"]["EVENT"], data_rate=self.options.fs)
         return markers_data, marker_names
+
+
+_worker_config = None
+_worker_processor = None
+
+
+def _configure_vicon_worker(calibration_files, options_file, rgbd_matching_files):
+    global _worker_config, _worker_processor
+    _worker_config = (calibration_files, options_file, rgbd_matching_files)
+    _worker_processor = None
+
+
+def process_vicon_trial(args):
+    global _worker_processor
+    trial_file, opensim_model, scale_setup = args
+    if _worker_processor is None:
+        if _worker_config is None:
+            raise RuntimeError("Vicon worker has not been configured.")
+        calibration_files, options_file, _ = _worker_config
+        _worker_processor = ViconProcessor()
+        _worker_processor.initialize(
+            calibration_files=calibration_files,
+            options_file=options_file,
+        )
+
+    _, _, rgbd_matching_files = _worker_config
+    _worker_processor.batch_process_trials(
+        [trial_file],
+        opensim_model=opensim_model,
+        scale=scale_setup,
+        rgbd_matching_files=rgbd_matching_files,
+    )
+    return trial_file
 
 
 if __name__ == "__main__":
