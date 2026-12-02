@@ -1,9 +1,10 @@
 import os
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from ..rtmlib_utils import get_wholebody_model, process_bag_file
+from .match_file_utils import find_matching_db3_files
 
 
 class ModelParametersDialog(tk.Toplevel):
@@ -82,6 +83,9 @@ class PoseEstimationApp:
         ttk.Button(file_frame, text="Add files", command=self.select_files).pack(side="left")
         ttk.Button(file_frame, text="Add folder", command=self.select_folder).pack(side="left", padx=8)
         ttk.Button(file_frame, text="Clear", command=self.clear_files).pack(side="left")
+        ttk.Button(file_frame, text="Load match files", command=self.find_match_files).pack(
+            side="right", padx=(8, 0)
+        )
         ttk.Button(file_frame, text="Model parameters", command=self.edit_model_parameters).pack(side="right")
 
         list_frame = ttk.Frame(root)
@@ -121,6 +125,30 @@ class PoseEstimationApp:
                 self.files.append(path)
                 self.file_list.insert("end", path)
         self.status.set(f"{len(self.files)} recording(s) selected.")
+
+    def find_match_files(self):
+        match_name = simpledialog.askstring(
+            "Match file name",
+            "Enter the match file name (default: file_match.txt).\n"
+            "Use '*' for partial names, e.g. '*_file_match.txt'.",
+            initialvalue="file_match.txt",
+            parent=self.root,
+        )
+        if match_name is None:
+            return
+        if not match_name:
+            match_name = "file_match.txt"
+        folder = filedialog.askdirectory(title="Select folder where to look for match files")
+        if not folder:
+            return
+
+        try:
+            files, match_files = find_matching_db3_files(folder, match_name)
+        except (OSError, UnicodeError, ValueError) as error:
+            messagebox.showerror("Could not load match files", str(error), parent=self.root)
+            return
+        self._add_files(files)
+        self.status.set(f"Found {len(match_files)} match files and loaded {len(files)} recording(s).")
 
     def clear_files(self):
         self.files.clear()

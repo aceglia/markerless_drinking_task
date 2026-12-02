@@ -17,12 +17,14 @@ the dependencies for the image-extraction app.
 ## Apps and processing order
 
 1. Extract RGB-D images if needed: activate `rgbd_pose_estimation` and run
-   `python gui_extract_images.py`.
+   `python gui_extract_images.py`. The app can load `.db3` recordings directly
+   or find them recursively from matching files.
 2. Estimate pose from `.db3` recordings: activate `rgbd_pose_estimation` and
    run `python gui_pose_estimation.py`. The model-parameters dialog sets the
    RTMLib mode, ONNX Runtime device, and whether to save annotated images.
-   The app saves the keypoints, RGB-D images, and camera configuration beside
-   each recording.
+   Recordings can also be loaded recursively from matching files. The app
+   saves the keypoints, RGB-D images, and camera configuration beside each
+   recording.
 3. Reconstruct 3D points and estimate RGB-D kinematics: activate
    `rgbd_kinematics` and run `python rgbd_processing_app.py`. Select the same
    `.db3` recordings used for pose estimation; this app reads the pose results

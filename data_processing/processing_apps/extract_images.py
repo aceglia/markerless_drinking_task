@@ -1,6 +1,7 @@
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox
+import threading
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from multiprocessing import Pool
 import json
 import cv2
@@ -9,6 +10,7 @@ import pyrealsense2 as rs
 from pathlib import Path
 
 from data_processing.camera_converter import CameraConverter
+from .match_file_utils import find_matching_db3_files
 
 
 def process_file(args):
@@ -97,6 +99,9 @@ def process_file(args):
         pipeline.stop()
 
 def process_files(files):
+    if len(files) == 1:
+        return [process_file((os.path.dirname(files[0]), os.path.basename(files[0])))]
+
     cpu_count = os.cpu_count()
     num_processes = max(1, cpu_count - 2)
 
@@ -108,200 +113,150 @@ def process_files(files):
     return results
 
 def process_folder(folder, single_file_path=None):
-    cpu_count = os.cpu_count()
-    num_processes = max(1, cpu_count - 2)
     files = []
-    folders = []
-    if folder != "":
-        files.extend([f for f in os.listdir(folder) if f.endswith(".db3")])
-        folders.extend([f for f in os.listdir(folder) if os.path.isdir(os.path.join(folder, f))])
+    if folder:
+        files.extend(
+            os.path.join(current_folder, filename)
+            for current_folder, _, filenames in os.walk(folder)
+            for filename in filenames
+            if filename.lower().endswith(".db3")
+        )
     if single_file_path:
-        files.append(os.path.basename(single_file_path))
-        folders.append(os.path.dirname(single_file_path))
+        files.append(single_file_path)
 
     if not files:
         raise RuntimeError("No .db3 files found in the selected folder.")
-
-    jobs = [(fold, f) for fold, f in zip(folders, files)]
-    if len(jobs) == 1:
-        results = [process_file(jobs[0])]
-    else:
-        with Pool(processes=num_processes) as pool:
-            results = pool.map(process_file, jobs)
-
-    return results
+    return process_files(files)
 
 
 class App:
     def __init__(self, root):
         self.root = root
+        self.root.title("RGB-D Image Extraction")
+        self.root.geometry("650x460")
+        self.files = []
 
-        root.title("RealSense image extractor")
-        root.geometry("550x500")
-        self.to_process_files = []
+        ttk.Label(root, text="Select RealSense .db3 recordings:").pack(anchor="w", padx=16, pady=(16, 6))
 
-        self.folder = tk.StringVar()
-        self.single_file_path = tk.StringVar()
-        self.match_folder = tk.StringVar()
+        file_frame = ttk.Frame(root)
+        file_frame.pack(fill="x", padx=16)
+        ttk.Button(file_frame, text="Add files", command=self.select_files).pack(side="left")
+        ttk.Button(file_frame, text="Add folder", command=self.select_folder).pack(side="left", padx=8)
+        ttk.Button(file_frame, text="Clear", command=self.clear_files).pack(side="left")
+        ttk.Button(file_frame, text="Load match files", command=self.find_match_files).pack(
+            side="right", padx=(8, 0)
+        )
 
-        # Folder selection
-        tk.Label(root, text="Input folder:").pack(pady=(20, 5))
-        frame = tk.Frame(root)
-        frame.pack(fill="x", padx=20)
-        tk.Entry(frame, textvariable=self.folder).pack(side="left", fill="x", expand=True)
-        self.fold_button = tk.Button(frame, text="Browse", command=self.select_folder)
-        self.fold_button.pack(side="left", padx=(5, 0))
-        
-        tk.Label(root, text="Input file:").pack(pady=(20, 5))
-        frame = tk.Frame(root)
-        frame.pack(fill="x", padx=20)
-        tk.Entry(frame, textvariable=self.single_file_path).pack(side="left", fill="x", expand=True)
-        self.sing_file = tk.Button(frame, text="Browse", command=self.select_single_file)
-        self.sing_file.pack(side="left", padx=(5, 0))
-        
-        tk.Label(root, text="Search for match file in subfolders:").pack(pady=(20, 5))
-        frame = tk.Frame(root)
-        frame.pack(fill="x", padx=20)
-        tk.Entry(frame, textvariable=self.match_folder).pack(side="left", fill="x", expand=True)
-        self.find_button = tk.Button(frame, text="Browse", command=self.find_match_files)
-        self.find_button.pack(side="left", padx=(5, 0))
-        self.find_button.config(state="active")
-        # Process button
-        self.process_button = tk.Button(root, text="Process", command=self.process)
-        self.process_button.pack(pady=20)
+        list_frame = ttk.Frame(root)
+        list_frame.pack(fill="both", expand=True, padx=16, pady=12)
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side="right", fill="y")
+        self.file_list = tk.Listbox(list_frame, yscrollcommand=scrollbar.set)
+        self.file_list.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.file_list.yview)
 
-        # Status
-        self.status = tk.StringVar(value="Select a folder.")
+        self.status = tk.StringVar(value="Select one or more .db3 recordings.")
+        ttk.Label(root, textvariable=self.status).pack(anchor="w", padx=16, pady=(0, 8))
 
-        tk.Label(root, textvariable=self.status).pack()
+        self.process_button = ttk.Button(root, text="Extract images", command=self.process)
+        self.process_button.pack(padx=16, pady=(0, 16), anchor="e")
 
     def find_match_files(self):
-        self.fold_button.config(state="disabled")
-        self.sing_file.config(state="disabled")
-        match_name = tk.simpledialog.askstring("Match file name", "Enter the match file name (default: file_match.txt):\n(You can use '*' for partial name such as : '*_file_match.txt' )", initialvalue="file_match.txt")
+        match_name = simpledialog.askstring(
+            "Match file name",
+            "Enter the match file name (default: file_match.txt).\n"
+            "Use '*' for partial names, e.g. '*_file_match.txt'.",
+            initialvalue="file_match.txt",
+            parent=self.root,
+        )
+        if match_name is None:
+            return
         if not match_name:
             match_name = "file_match.txt"
-        self.match_file_name = match_name.replace("*", "")
         folder = filedialog.askdirectory(title="Select folder where to look for match files")
-        if folder:
-            self.match_folder.set(folder)
-            self.status.set("Match folder selected.")
-            self.to_process_files, match_files = self.find_match_files_in_subfolders(folder)
-            self.status.set(f"Found {len(match_files)} match files, {len(self.to_process_files)} '.db3' files to process.")
-
-    def extract_db3_from_match_files(self, match_files):
-        # find what come after : RGBD File Name:
-        files = []
-        with open(match_files, "r") as f:
-            lines = f.readlines()
-            for line in lines:
-                if "RGBD File Name:" in line:
-                    db3_file = line.split("RGBD File Name:")[1].split('.db3')[0].strip()
-                    files.append(os.path.join(os.path.dirname(match_files), db3_file))
-        return files
-
-    def find_match_files_in_subfolders(self, folder):
-        if not os.path.isdir(folder):
-            messagebox.showerror("Error", "Selected folder does not exist.")
+        if not folder:
             return
 
-        file_to_process = []
-        match_files = []
-        in_folder = os.listdir(folder)
-        to_process = [obj for obj in in_folder if os.path.isdir(os.path.join(folder, obj)) or self.match_file_name in obj]
-        for obj in to_process:
-            if os.path.isdir(os.path.join(folder, obj)):
-                file_tmp, match_file_tmp  = self.find_match_files_in_subfolders(os.path.join(folder, obj))
-            elif self.match_file_name in obj: 
-                file_tmp = self.extract_db3_from_match_files(os.path.join(folder, obj))
-                match_file_tmp = [os.path.join(folder, obj)]
-            else:
-                continue
-            file_to_process.extend(file_tmp)
-            match_files.extend(match_file_tmp)
-        return file_to_process, match_files
+        try:
+            files, match_files = find_matching_db3_files(folder, match_name)
+        except (OSError, UnicodeError, ValueError) as error:
+            messagebox.showerror("Could not load match files", str(error), parent=self.root)
+            return
+        self._add_files(files)
+        self.status.set(f"Found {len(match_files)} match files and loaded {len(files)} recording(s).")
+
+    def select_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select RealSense recordings",
+            filetypes=(("RealSense DB3 files", "*.db3"), ("All files", "*.*")),
+        )
+        self._add_files(paths)
 
     def select_folder(self):
-        folder = filedialog.askdirectory(title="Select folder containing '.db3' files")
-
+        folder = filedialog.askdirectory(title="Select folder containing .db3 recordings")
         if folder:
-            self.folder.set(folder)
-            self.status.set("Folder selected.")
+            paths = [
+                os.path.join(folder, name)
+                for name in sorted(os.listdir(folder))
+                if name.lower().endswith(".db3") and os.path.isfile(os.path.join(folder, name))
+            ]
+            self._add_files(paths)
 
-    def select_single_file(self):
-        self.find_button.config(state="disabled")
-        file_path = filedialog.askopenfilename(title="Select a '.db3' file", filetypes=[("DB3 files", "*.db3")])
+    def _add_files(self, paths):
+        for path in paths:
+            if path not in self.files:
+                self.files.append(path)
+                self.file_list.insert("end", path)
+        self.status.set(f"{len(self.files)} recording(s) selected.")
 
-        if file_path:
-            self.single_file_path.set(file_path)
-            self.status.set("Single file selected.")
+    def clear_files(self):
+        self.files.clear()
+        self.file_list.delete(0, "end")
+        self.status.set("Select one or more .db3 recordings.")
 
     def process(self):
-        self.find_button.config(state="active")
-        self.fold_button.config(state="active")
-        self.sing_file.config(state="active")
+        if not self.files:
+            messagebox.showwarning("No recordings selected", "Select one or more .db3 recordings first.")
+            return
 
-        folder = self.folder.get()
-        single_file_path = self.single_file_path.get()
-
-        if not folder and not single_file_path:
-            messagebox.showwarning("No folder or file", "Please select a folder or a single file.")
+        missing_files = [path for path in self.files if not os.path.isfile(path)]
+        if missing_files:
+            messagebox.showerror("Recording not found", "\n".join(missing_files))
             return
 
         self.process_button.config(state="disabled")
-        self.status.set("Processing...")
+        self.status.set("Starting image extraction...")
+        threading.Thread(target=self._process_files, args=(self.files.copy(),), daemon=True).start()
 
-        import threading
-
-        thread = threading.Thread(target=self.run_processing, args=(folder, single_file_path, self.to_process_files), daemon=True)
-        thread.start()       
-
-    def run_processing(self, folder, single_file_path, to_process_files):
-
+    def _process_files(self, files):
         try:
-            if len(to_process_files) > 0:
-                results = process_files(
-                    to_process_files
-                )
-            else:
-                results = process_folder(
-                    folder,
-                    single_file_path if single_file_path else None
+            results = process_files(files)
+        except Exception as error:
+            self.root.after(0, self._processing_failed, str(error))
+            return
 
-                )
+        successes = [(name, count) for name, count, error in results if error is None]
+        failures = [(name, error) for name, _, error in results if error is not None]
+        self.root.after(0, self._processing_finished, successes, failures)
 
-            successful = 0
-            failed = 0
-
-            for file, count, error in results:
-                if error:
-                    print(f"ERROR: {file}: {error}")
-                    failed += 1
-                else:
-                    print(f"Finished: {file} ({count} frames)")
-                    successful += 1
-
-            self.root.after(0, lambda: self.processing_finished(successful, failed))
-
-        except Exception as e:
-
-            self.root.after(0, lambda: self.processing_error(str(e)))
-        self.fold_button.config(state="active")
-        self.sing_file.config(state="active")
-        self.find_button.config(state="active")
-
-    def processing_finished(self, successful, failed):
-
+    def _processing_failed(self, error):
         self.process_button.config(state="normal")
+        self.status.set("Image extraction failed.")
+        messagebox.showerror("Image extraction failed", error, parent=self.root)
 
-        self.status.set(f"Finished: {successful} successful, {failed} failed.")
-
-        messagebox.showinfo("Processing finished", f"Successful: {successful}\n" f"Failed: {failed}")
-
-    def processing_error(self, error):
-
+    def _processing_finished(self, successes, failures):
         self.process_button.config(state="normal")
-
-        self.status.set("Error.")
-
-        messagebox.showerror("Processing error", error)
+        self.status.set(f"Finished: {len(successes)} successful, {len(failures)} failed.")
+        if failures:
+            details = "\n".join(f"{name}: {error}" for name, error in failures)
+            messagebox.showwarning(
+                "Image extraction completed with errors",
+                f"Successful: {len(successes)}\nFailed: {len(failures)}\n\n{details}",
+                parent=self.root,
+            )
+        else:
+            messagebox.showinfo(
+                "Image extraction finished",
+                f"Processed {len(successes)} recording(s).",
+                parent=self.root,
+            )
