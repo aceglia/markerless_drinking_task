@@ -12,10 +12,6 @@ import cv2
 import pickle
 import open3d as o3d
 
-try:
-    from ultralytics import YOLO
-except ImportError:
-    pass
 from .projection_utils import get_pc, perform_icp, transform_spheres
 from .io_utils import write_trc, return_unique_keypoints
 from .trajectory_utils import smooth_trajectory
@@ -33,6 +29,8 @@ class Keypoints3DProcessor:
 
     def _get_yolo_model(self):
         if self._yolo_model is None:
+            from ultralytics import YOLO
+
             self._yolo_model = YOLO("yolo26s.pt", verbose=False)
         return self._yolo_model
 

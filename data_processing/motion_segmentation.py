@@ -1,7 +1,12 @@
+import json
 import numpy as np
 import matplotlib.pyplot as plt
 import pickle
 import re
+import subprocess
+import sys
+import tempfile
+import os
 
 from .camera_converter import CameraConverter
 try:
@@ -9,10 +14,6 @@ try:
 except ImportError:
     pass
 
-try:
-    from ultralytics import YOLO
-except ImportError:
-    pass
 
 
 class MotionSegmentation:
@@ -25,7 +26,6 @@ class MotionSegmentation:
         self.fps = fps
         self.time = np.arange(expe_markers.shape[-1]) / fps
         self._compute_velocity()
-        self._yolo_model = None
 
     def _compute_velocity(self):
         self.markers_velocity = np.gradient(self.expe_markers, 1 / self.fps, axis=-1, edge_order=1)
@@ -152,32 +152,29 @@ class MotionSegmentation:
     def _time_from_idx(self, idx):
         return idx / self.fps
 
-    def _get_yolo_model(self):
-        if self._yolo_model is None:
-            self._yolo_model = YOLO("yolo26s.pt")
-        return self._yolo_model
+    def _detect_cups_in_worker(self, candidate_image_paths):
+        worker_path = os.path.join(os.path.dirname(__file__), "cup_detection_worker.py")
+        with tempfile.TemporaryDirectory(prefix="rgbd_cup_detection_") as temp_dir:
+            request_path = os.path.join(temp_dir, "request.json")
+            result_path = os.path.join(temp_dir, "result.json")
+            with open(request_path, "w", encoding="utf-8") as request_file:
+                json.dump({"candidate_image_paths": candidate_image_paths}, request_file)
 
-    def _detect_cup(self, color_img):
-        model = self._get_yolo_model()
-        results = model(color_img)
-        cup_boxes = []
-        for result in results:
-            for box in result.boxes:               
-                if model.names[int(box.cls)] == "cup":
-                    cup_boxes.append(box.xyxy[0].cpu().numpy())
-        cup_center = None
-        # check if multiple cups are detected and select the bigest bbox
-        if len(cup_boxes) > 1:
-            cup_areas = [(box[2] - box[0]) * (box[3] - box[1]) for box in cup_boxes]
-            cup_centers = [[(box[0] + box[2]) / 2, (box[1] + box[3]) / 2] for box in cup_boxes]
-            largest_cup_idx = np.argmax(cup_areas)
-            cup_center = np.array(cup_centers[largest_cup_idx]).astype(int)
-        if len(cup_boxes) == 1:
-            box = cup_boxes[0]
-            cup_center = np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]).astype(int)
-        if cup_center is not None:
-            cup_centers = cup_center 
-        return cup_center
+            result = subprocess.run(
+                [sys.executable, worker_path, request_path, result_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                details = result.stderr.strip() or result.stdout.strip()
+                raise RuntimeError(
+                    f"Cup-detection worker failed with exit code {result.returncode}: {details}"
+                )
+            if not os.path.isfile(result_path):
+                raise RuntimeError("Cup-detection worker exited without writing its result.")
+            with open(result_path, "r", encoding="utf-8") as result_file:
+                return json.load(result_file)
 
     def get_transporting_event(self, threshold=0.15):
         signal_size = self.wrist_marker.shape[-1]
@@ -224,31 +221,43 @@ class MotionSegmentation:
         return (idx_start, idx_end)
 
     def _get_from_img(self, img_paths, camera, cup_offset=0.05):
+        color_paths, depth_paths = img_paths
+        frame_count = min(len(color_paths), len(depth_paths))
+        if frame_count == 0:
+            raise ValueError("Cup tracking requires at least one color/depth image pair.")
+
+        candidate_indices = []
+        candidate_image_paths = []
+        for event in (self.onset_idx, self.offset_idx):
+            first_index = max(0, int(event))
+            indices = list(range(first_index, min(first_index + 30, frame_count)))
+            candidate_indices.append(indices)
+            candidate_image_paths.append([color_paths[index] for index in indices])
+
+        detections = self._detect_cups_in_worker(candidate_image_paths)
+        if len(detections) != len(candidate_indices):
+            raise RuntimeError("Cup-detection worker returned an unexpected number of results.")
+
         cup_centers = []
-        iterations = 30
-        count = 0
-        for event in [self.onset_idx, self.offset_idx]:
-            while count < iterations:
-                count += 1
-                try:
-                    color_img = cv2.imread(img_paths[0][event])
-                    depth_img = cv2.imread(img_paths[1][event], cv2.IMREAD_ANYDEPTH)
-                except Exception as e:
-                    event += 1
-                    continue
-                cup_center = self._detect_cup(color_img)
-                if cup_center is None:
-                    event += 1
-                    continue
-                center_meters = camera.get_markers_pos_3d(cup_center[None], depth_img, 5, depth_in_meter=True, in_pixel=False)
-                center_meters[-1] += cup_offset
-                break
-            cup_centers.append(center_meters)
-            count = 0
-        if len(cup_centers) > 1:
-            self.cup_centers = camera.align_with_z(np.array(cup_centers).reshape(2, 3))
-        else:
-            self.cup_centers = cup_centers
+        for indices, detection in zip(candidate_indices, detections):
+            if detection is None:
+                raise RuntimeError("Cup was not detected near a motion event.")
+            candidate_index = detection["candidate_index"]
+            if not isinstance(candidate_index, int) or not 0 <= candidate_index < len(indices):
+                raise RuntimeError("Cup-detection worker returned an invalid image index.")
+
+            frame_index = indices[candidate_index]
+            depth_img = cv2.imread(depth_paths[frame_index], cv2.IMREAD_ANYDEPTH)
+            if depth_img is None:
+                raise FileNotFoundError(f"Could not read depth image: {depth_paths[frame_index]}")
+            cup_center = np.asarray(detection["center"], dtype=int)
+            center_meters = camera.get_markers_pos_3d(
+                cup_center[None], depth_img, 5, depth_in_meter=True, in_pixel=False
+            )
+            center_meters[-1] += cup_offset
+            cup_centers.append(center_meters.reshape(3))
+
+        self.cup_centers = camera.align_with_z(np.asarray(cup_centers).reshape(2, 3))
 
     def _get_from_marker(self):
         self.cup_centers = [self.expe_markers[:, self.experimental_marker_names.index("cup"), 0], 
