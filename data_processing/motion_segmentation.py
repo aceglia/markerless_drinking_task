@@ -71,15 +71,16 @@ class MotionSegmentation:
 
     def get_onset_offset(self, threshold=0.05):
         wrist_tmp = abs(self.wrist_velocity)
+        if wrist_tmp.size == 0:
+            raise ValueError("Cannot detect motion onset/offset from an empty wrist-velocity signal.")
         max_value = np.max(wrist_tmp, axis=0)
         idxs = np.where(wrist_tmp > (threshold * max_value))[0]
         if len(idxs) == 0:
             onset_idx = 0
         else:
             onset_idx = self._find_local_minima(wrist_tmp, idxs[0], window=30, backward=True)
-        offset_idx = np.where(wrist_tmp > (threshold * max_value))[0]
         if len(idxs) == 0:
-            offset_idx = len(self.wrist_marker_speed_norm) - 1
+            offset_idx = len(wrist_tmp) - 1
         else:
             offset_idx = self._find_local_minima(wrist_tmp, idxs[-1], window=30, backward=False)
             
@@ -88,25 +89,45 @@ class MotionSegmentation:
         return onset_idx, offset_idx
 
     def _find_local_minima(self, data, detection, window=30, backward=True):
+        data = np.asarray(data)
+        if data.ndim != 1:
+            raise ValueError("Local-minima detection expects a one-dimensional signal.")
+        if data.size == 0:
+            raise ValueError("Cannot find a local minimum in an empty signal.")
+        if window < 0:
+            raise ValueError("The local-minima search window must be non-negative.")
+
+        signal_size = data.size
+        detection = int(np.clip(detection, 0, signal_size - 1))
+        window = int(window)
+
         # check if ascending or descending gradient to find local minima
-        is_ascending = bool(np.all(np.diff(data[detection-2:detection+2]) >= 0))
+        trend_start = max(0, detection - 2)
+        trend_end = min(signal_size, detection + 2)
+        is_ascending = bool(np.all(np.diff(data[trend_start:trend_end]) >= 0))
 
         if backward:
-            data_tmp = data[int(max(0, detection - window)):detection]
+            search_start = max(0, detection - window)
+            data_tmp = data[search_start:detection]
         else:
-            data_tmp = data[detection:min(len(data), detection + window)]
+            search_start = detection
+            data_tmp = data[detection:min(signal_size, detection + window)]
+
+        if data_tmp.size < 2:
+            return detection
+
         grad = -np.gradient(data_tmp) if not is_ascending else np.gradient(data_tmp)
         local_minima = np.where(grad < 0)[0]
         if backward:
             if len(local_minima) == 0:
-                return int(max(0, detection - window))
+                return search_start
             else:
-                return local_minima[-1] + int(max(0, detection - window))
+                return local_minima[-1] + search_start
         else:
             if len(local_minima) == 0:
-                return min(len(data), detection + window)
+                return min(signal_size - 1, detection + window)
             else:
-                return local_minima[0] + detection
+                return min(signal_size - 1, local_minima[0] + detection)
 
     def get_drinking_event(self, threshold=0.15):
         min_dist_idx = np.argmin(self.nose_wrist_dist)
@@ -159,29 +180,43 @@ class MotionSegmentation:
         return cup_center
 
     def get_transporting_event(self, threshold=0.15):
+        signal_size = self.wrist_marker.shape[-1]
+        if signal_size == 0:
+            raise ValueError("Cannot detect transport events from an empty wrist-marker signal.")
+
         center_to_hand_dist_start = np.linalg.norm(self.wrist_marker - self.cup_centers[0].reshape(3, 1), axis=0)
         center_to_hand_dist_end = np.linalg.norm(self.wrist_marker - self.cup_centers[1].reshape(3, 1), axis=0)
         self.cup_center_start_to_end = np.linalg.norm(self.cup_centers[0] - self.cup_centers[1])
-        min_start = np.min(center_to_hand_dist_start[self.onset_idx : self.drinking_start_idx])
-        min_end = np.min(center_to_hand_dist_end[self.drinking_end_idx : self.offset_idx])
-        idx_start = np.where(
-            center_to_hand_dist_start[self.onset_idx : self.drinking_start_idx]
-            <= min_start + threshold * min_start
-        )[0]
-        idx_end = np.where(
-            center_to_hand_dist_end[self.drinking_end_idx : self.offset_idx]
-            <= min_end + threshold * min_end
-        )[0]
-        if len(idx_start) == 0:
-            idx_start = 0
+        start = int(np.clip(self.onset_idx, 0, signal_size))
+        start_end = int(np.clip(self.drinking_start_idx, 0, signal_size))
+        end = int(np.clip(self.drinking_end_idx, 0, signal_size))
+        end_end = int(np.clip(self.offset_idx, 0, signal_size))
+        start_distances = center_to_hand_dist_start[start:start_end]
+        end_distances = center_to_hand_dist_end[end:end_end]
+
+        valid_start = np.flatnonzero(np.isfinite(start_distances))
+        if valid_start.size == 0:
+            idx_start = min(start, signal_size - 1)
         else:
-            idx_start = idx_start[-1] + self.onset_idx
+            min_start = np.min(start_distances[valid_start])
+            idx_start = np.flatnonzero(
+                np.isfinite(start_distances)
+                & (start_distances <= min_start + threshold * min_start)
+            )
+            idx_start = int(idx_start[-1] + start)
             if threshold > 0:
                 idx_start = self._find_local_minima(center_to_hand_dist_start, idx_start, window=30, backward=True)
-        if len(idx_end) == 0:
-            idx_end = len(center_to_hand_dist_end) - 1
+
+        valid_end = np.flatnonzero(np.isfinite(end_distances))
+        if valid_end.size == 0:
+            idx_end = min(end, signal_size - 1)
         else:
-            idx_end = idx_end[0] + self.drinking_end_idx
+            min_end = np.min(end_distances[valid_end])
+            idx_end = np.flatnonzero(
+                np.isfinite(end_distances)
+                & (end_distances <= min_end + threshold * min_end)
+            )
+            idx_end = int(idx_end[0] + end)
             if threshold > 0:
                 idx_end = self._find_local_minima(center_to_hand_dist_end, idx_end, window=30, backward=False)
         self.transport_start_idx = idx_start
